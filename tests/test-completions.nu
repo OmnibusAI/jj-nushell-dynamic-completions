@@ -79,24 +79,79 @@ let all_bookmarks = [another-bookmark my-feature-bookmark zzz-third]
     print $"FAIL 5  expected --repository among ($v)"; $failures += 1
   }
 
-  # 6. dispatch: jj lines handled, others delegate to the fallback
+  # The remaining tests drive the closure through Nushell's real completion
+  # engine (`commandline complete`), which binds completer inputs by name.
+
+  # 6. dispatch: jj lines handled, others delegate to the fallback with the
+  #    {token, place, buffer} input record
   $count += 1
-  let probe = (jj-external-completer --fallback {|spans| [{ value: $"FB:($spans | first)" }] })
-  let jj_out = (do $probe [jj bookmark delete ""] | get value)
-  let other = (do $probe [git status] | get value)
-  if ("another-bookmark" in $jj_out) and ($other == ["FB:git"]) {
+  $env.config.completions.external = {
+    enable: true
+    completer: (jj-external-completer --fallback {|input|
+      [{ value: $"FB:($input.place.command | str join ' '):($input.token.text):($input.buffer)" }]
+    })
+  }
+  let jj_out = ("jj bookmark delete " | commandline complete)
+  let other = ("git sta" | commandline complete)
+  if ("another-bookmark" in $jj_out) and ($other == ["FB:git sta:sta:git sta"]) {
     print "ok   6  dispatch routes jj to jj-complete and others to fallback"
   } else {
     print $"FAIL 6  jj_out=($jj_out | first 3) other=($other)"; $failures += 1
   }
 
-  # 7. no fallback configured -> null for non-jj (Nushell uses its default)
+  # 7. no fallback configured -> null for non-jj, so Nushell's default (file)
+  #    completion applies. `cat` is external, so the external completer runs;
+  #    the path is absolute because `commandline complete` resolves relative
+  #    paths against the shell's startup directory, not this script's `cd`.
   $count += 1
-  let bare = (jj-external-completer)
-  if ((do $bare [git status]) == null) {
-    print "ok   7  non-jj command with no fallback yields null"
+  let line = $"cat ($repo)/fi"
+  $env.config.completions.external = { enable: false, completer: null }
+  let builtin = ($line | commandline complete)
+  $env.config.completions.external = { enable: true, completer: (jj-external-completer) }
+  let bare = ($line | commandline complete)
+  if ($bare == $builtin) and ($bare | any {|p| $p ends-with "file.txt" }) {
+    print "ok   7  non-jj command with no fallback defers to Nushell's default"
   } else {
-    print "FAIL 7  expected null for non-jj without fallback"; $failures += 1
+    print $"FAIL 7  expected ($builtin), got ($bare)"; $failures += 1
+  }
+
+  # 8. Nushell presents candidates in jj's order (no re-sort or re-filter)
+  $count += 1
+  let presented = ("jj bookmark delete " | commandline complete)
+  let raw = (values [jj bookmark delete ""])
+  if $presented == $raw {
+    print "ok   8  presented order matches jj's order"
+  } else {
+    print $"FAIL 8  expected ($raw | first 5), got ($presented | first 5)"; $failures += 1
+  }
+
+  # 9. flags carry --flag-style; values are left to the theme
+  $count += 1
+  $env.config.completions.external = {
+    enable: true
+    completer: (jj-external-completer --flag-style "red")
+  }
+  let recs = ("jj bookmark delete " | commandline complete --detailed)
+  let flag = ($recs | where value == "--repository" | first)
+  let value = ($recs | where value == "another-bookmark" | first)
+  if ($flag.style? == "red") and ($value.style? == null) {
+    print "ok   9  flags styled, values unstyled"
+  } else {
+    print $"FAIL 9  flag=($flag) value=($value)"; $failures += 1
+  }
+
+  # 10. the completer uses named inputs, so Nushell emits no deprecation warning
+  $count += 1
+  let probe = (
+    ^$nu.current-exe -n -c $"use '($MODULE)' *
+      $env.config.completions.external = { enable: true, completer: \(jj-external-completer\) }
+      'jj bookmark delete ' | commandline complete | ignore"
+    | complete
+  )
+  if ($probe.exit_code == 0) and ("deprecated" not-in $probe.stderr) {
+    print "ok  10  no deprecation warnings"
+  } else {
+    print $"FAIL 10  exit=($probe.exit_code) stderr=($probe.stderr)"; $failures += 1
   }
 
 cd /

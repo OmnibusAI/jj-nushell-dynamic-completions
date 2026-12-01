@@ -17,10 +17,15 @@ records, wiring it in as an [external
 completer](https://www.nushell.sh/cookbook/external_completers.html). Every jj
 completer is reused as-is, so completions track jj's own logic across versions.
 
+Candidates keep jj's ordering (local bookmarks, change IDs, remote
+bookmarks, then flags), and flags are styled apart from values.
+
 This is a bridge, not a plugin — Nushell plugins add commands, they can't
 register completers for an external binary like `jj`.
 
 ## Setup
+
+Requires Nushell 0.116+.
 
 Add to `config.nu` (use an **absolute path**; `use` resolves relative to the
 config file, not your cwd):
@@ -38,26 +43,29 @@ $env.config.completions.external = {
 ### Coexisting with other completers
 
 Nushell allows one external completer. To keep completions for other commands,
-pass a fallback — jj lines are handled here, everything else delegates:
+pass a fallback — jj lines are handled here, everything else delegates. The
+fallback receives the completer input as one record, `{token, place, buffer}`:
 
 ```nushell
-let carapace = {|spans| carapace $spans.0 nushell ...$spans | from json }
-
 $env.config.completions.external.completer = (
-  jj-external-completer --fallback $carapace
+  jj-external-completer --fallback {|input| my-completer $input.place.command }
 )
 ```
 
-The fallback is any completer closure (carapace, fish-bridge, your own).
+To reuse an existing completer that takes named inputs (e.g. `{|place| …}`),
+adapt it: `--fallback {|input| do $other $input.place }`.
 
 ## API
 
-- `jj-complete (spans: list<string>) -> list<record>` — core: takes a command
-  line's tokens, returns `{value, description}` candidates from jj's engine.
-- `jj-external-completer [--fallback: closure] -> closure` — builds the closure
-  for `$env.config.completions.external.completer`. Routes `jj …` lines to
-  `jj-complete`; delegates others to `--fallback`, or returns `null` (Nushell's
-  default completion) when none is given.
+- `jj-complete (words: list<string>) -> list<record>` — core: takes the tokens
+  of a jj command (Nushell's `$place.command`, partial word last), returns
+  `{value, description}` candidates from jj's engine, in jj's order.
+- `jj-external-completer [--fallback: closure] [--flag-style: any] -> closure` —
+  builds the closure for `$env.config.completions.external.completer`. Routes
+  `jj …` lines to `jj-complete`, unsorted and unfiltered, with flags styled by
+  `--flag-style` (colour name or `{fg, bg, attr}`; default `dark_gray`).
+  Delegates other lines to `--fallback` with `{token, place, buffer}`, or
+  returns `null` (Nushell's default completion) when none is given.
 
 ## Tests
 
@@ -66,7 +74,8 @@ nu tests/test-completions.nu
 ```
 
 Builds a throwaway jj repo with known bookmarks, exercises the completer
-end-to-end, and exits nonzero on failure.
+end-to-end through Nushell's completion engine (`commandline complete`), and
+exits nonzero on failure.
 
 ## Caveats
 
@@ -76,7 +85,7 @@ end-to-end, and exits nonzero on failure.
 - **One subprocess per Tab.** Latency is dominated by process spawn; jj uses
   `--ignore-working-copy` internally to stay cheap. Consider caching if it ever
   feels sluggish on large repos.
-- **Ordering.** Candidates are returned as a plain list, so Nushell applies its
-  own sort rather than preserving jj's semantic ordering.
+- **Styling by kind.** jj's shell output carries only value and description,
+  not the candidate's kind, so only flags vs values can be styled reliably.
 - **Native path.** If clap-rs/clap#5841 (native Nushell dynamic support) lands
   and jj adopts it, `jj util completion nushell` would supersede this bridge.
